@@ -1,0 +1,551 @@
+---
+title: "FLINT sample code"
+author: "Xincheng Li"
+date: "2026-06-10"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+```{r}
+library(lme4)
+library(dplyr)
+library(purrr)
+library(tidyr)
+
+## =========================================================
+## 1. One-dataset simulation
+## =========================================================
+sim_one_dataset_multi <- function(n = 200, p = 50, p_signal = 5) {
+  
+  times <- c(0, 1, 2)
+  
+  alpha0 <- 0
+  alpha1 <- 0.3
+  alpha2 <- 0.5
+  alpha3 <- 1.5
+  
+  beta0  <- 0
+  gamma1 <- 0.1
+  beta1  <- 1.2
+  
+  sigma_b0 <- 0.3
+  sigma_b1 <- 0.15
+  sigma_m  <- 0.15
+  sigma_y  <- 0.7
+  
+  T_i <- rbinom(n, size = 1, prob = 0.5)
+  n_time <- length(times)
+  
+  alpha3_vec <- c(rep(alpha3, p_signal), rep(0, p - p_signal))
+  beta1_vec  <- c(rep(beta1,  p_signal), rep(0, p - p_signal))
+  
+  b0_mat <- matrix(rnorm(n * p, 0, sigma_b0), nrow = n, ncol = p)
+  b1_mat <- matrix(rnorm(n * p, 0, sigma_b1), nrow = n, ncol = p)
+  
+  S_true <- matrix(NA_real_, nrow = n, ncol = p)
+  for (k in 1:p) {
+    S_true[, k] <- alpha2 + alpha3_vec[k] * T_i + b1_mat[, k]
+  }
+  
+  M_arr <- array(NA_real_, dim = c(n, n_time, p))
+  for (k in 1:p) {
+    for (j in 1:n_time) {
+      t_j <- times[j]
+      mean_ijk <- alpha0 +
+        alpha1 * T_i +
+        alpha2 * t_j +
+        alpha3_vec[k] * (t_j * T_i) +
+        b0_mat[, k] +
+        b1_mat[, k] * t_j
+      
+      M_arr[, j, k] <- mean_ijk + rnorm(n, 0, sigma_m)
+    }
+  }
+  
+  linpred_Y <- beta0 + gamma1 * T_i +
+    rowSums(S_true * matrix(beta1_vec, n, p, byrow = TRUE))
+  Y <- linpred_Y + rnorm(n, 0, sigma_y)
+  
+  id_vec   <- rep(1:n, times = n_time)
+  time_vec <- rep(times, each = n)
+  T_vec    <- rep(T_i, times = n_time)
+  
+  long_dat <- data.frame(
+    id   = id_vec,
+    time = time_vec,
+    T    = T_vec
+  )
+  
+  for (k in 1:p) {
+    long_dat[[paste0("M", k)]] <- as.vector(M_arr[, , k])
+  }
+  
+  outcome_dat <- data.frame(
+    id = 1:n,
+    T  = T_i,
+    Y  = Y
+  )
+  
+  list(
+    long_dat    = long_dat,
+    outcome_dat = outcome_dat,
+    S_true      = S_true,
+    alpha3_vec  = alpha3_vec,
+    beta1_vec   = beta1_vec,
+    true_ie     = alpha3_vec * beta1_vec
+  )
+}
+
+```
+
+
+
+
+```{r}
+## =========================================================
+## 2. Mixed-model screening
+## =========================================================
+fit_one_mixed_sim <- function(df) {
+  if (dplyr::n_distinct(df$T) < 2 || dplyr::n_distinct(df$time) < 2) {
+    return(tibble(
+      beta_T      = NA_real_,
+      beta_time   = NA_real_,
+      beta_Ttime  = NA_real_,
+      se_T        = NA_real_,
+      se_time     = NA_real_,
+      se_Ttime    = NA_real_,
+      p_T         = NA_real_,
+      p_time      = NA_real_,
+      p_Ttime     = NA_real_,
+      n           = nrow(df)
+    ))
+  }
+  
+  fit <- try(
+    lmer(value ~ T * time + (1 | id), data = df, REML = FALSE),
+    silent = TRUE
+  )
+  
+  if (inherits(fit, "try-error")) {
+    return(tibble(
+      beta_T      = NA_real_,
+      beta_time   = NA_real_,
+      beta_Ttime  = NA_real_,
+      se_T        = NA_real_,
+      se_time     = NA_real_,
+      se_Ttime    = NA_real_,
+      p_T         = NA_real_,
+      p_time      = NA_real_,
+      p_Ttime     = NA_real_,
+      n           = nrow(df)
+    ))
+  }
+  
+  coefs <- summary(fit)$coefficients
+  
+  get_row <- function(name) {
+    if (name %in% rownames(coefs)) coefs[name, ] else rep(NA_real_, ncol(coefs))
+  }
+  
+  r_T     <- get_row("T")
+  r_time  <- get_row("time")
+  r_Ttime <- get_row("T:time")
+  
+  get_p <- function(row) {
+    if (is.na(row[["Estimate"]]) || is.na(row[["Std. Error"]])) return(NA_real_)
+    z <- row[["Estimate"]] / row[["Std. Error"]]
+    2 * pnorm(-abs(z))
+  }
+  
+  tibble(
+    beta_T      = r_T[["Estimate"]],
+    se_T        = r_T[["Std. Error"]],
+    p_T         = get_p(r_T),
+    beta_time   = r_time[["Estimate"]],
+    se_time     = r_time[["Std. Error"]],
+    p_time      = get_p(r_time),
+    beta_Ttime  = r_Ttime[["Estimate"]],
+    se_Ttime    = r_Ttime[["Std. Error"]],
+    p_Ttime     = get_p(r_Ttime),
+    n           = nrow(df)
+  )
+}
+
+select_mediators_mixed_sim <- function(long_dat,
+                                       p,
+                                       alpha_screen = 0.05,
+                                       min_keep = 1i) {
+  
+  mixed_results <- purrr::map_dfr(1:p, function(k) {
+    mk <- paste0("M", k)
+    df_k <- long_dat[, c("id", "time", "T", mk)]
+    names(df_k)[names(df_k) == mk] <- "value"
+    
+    out_k <- fit_one_mixed_sim(df_k)
+    out_k$k <- k
+    out_k
+  })
+  
+  mixed_results <- mixed_results %>%
+    mutate(p_adj_Ttime = p.adjust(p_Ttime, method = "BH")) %>%
+    arrange(p_Ttime)
+  
+  cand1 <- which(!is.na(mixed_results$p_adj_Ttime) &
+                   mixed_results$p_adj_Ttime < alpha_screen)
+  
+  if (length(cand1) == 0) {
+    cand2 <- which(!is.na(mixed_results$p_Ttime) &
+                     mixed_results$p_Ttime < alpha_screen)
+  } else {
+    cand2 <- integer(0)
+  }
+  
+  if (length(cand1) > 0) {
+    chosen_idx <- cand1
+  } else if (length(cand2) > 0) {
+    chosen_idx <- cand2
+  } else {
+    K <- min(min_keep, p)
+    chosen_idx <- seq_len(K)
+  }
+  
+  selected_ids <- mixed_results$k[chosen_idx]
+  
+  list(
+    selected_mediators = selected_ids,
+    results_table      = mixed_results
+  )
+}
+
+
+```
+
+
+
+
+
+```{r}
+## =========================================================
+## 3. Estimate subject-specific slopes
+## =========================================================
+estimate_slopes_multi <- function(long_dat, p, covariates = NULL) {
+  ids <- sort(unique(long_dat$id))
+  n   <- length(ids)
+  
+  S_hat <- matrix(NA_real_, nrow = n, ncol = p)
+  colnames(S_hat) <- paste0("S", 1:p)
+  
+  id_index <- setNames(seq_along(ids), ids)
+  
+  for (k in 1:p) {
+    mk <- paste0("M", k)
+    
+    keep_cols <- c("id", "time", "T", covariates, mk)
+    df_k <- long_dat[, keep_cols, drop = FALSE]
+    names(df_k)[names(df_k) == mk] <- "M"
+    
+    df_k <- df_k %>%
+      mutate(
+        id   = factor(id),
+        time = as.numeric(time),
+        T    = as.numeric(T)
+      )
+    
+    if (!is.null(covariates) && length(covariates) > 0) {
+      fixed_part <- paste("T * time +", paste(covariates, collapse = " + "))
+      form <- as.formula(paste("M ~", fixed_part, "+ (time | id)"))
+    } else {
+      form <- M ~ T * time + (time | id)
+    }
+    
+    fit <- try(lmer(form, data = df_k, REML = TRUE), silent = TRUE)
+    
+    if (inherits(fit, "try-error")) next
+    
+    fe <- fixef(fit)
+    if (!("time" %in% names(fe)) || !("T:time" %in% names(fe))) next
+    
+    alpha2k <- unname(fe["time"])
+    alpha3k <- unname(fe["T:time"])
+    
+    re_id <- ranef(fit)$id
+    if (!("time" %in% colnames(re_id))) next
+    
+    b1_i <- re_id[, "time"]
+    names(b1_i) <- rownames(re_id)
+    
+    subj_info <- df_k %>%
+      distinct(id, T) %>%
+      mutate(id_char = as.character(id))
+    
+    S_k <- alpha2k + alpha3k * subj_info$T + b1_i[subj_info$id_char]
+    S_hat[id_index[subj_info$id_char], k] <- S_k
+  }
+  
+  data.frame(id = ids, S_hat, row.names = NULL)
+}
+
+```
+
+
+```{r}
+## =========================================================
+## 4. Joint mediation with delta-method inference
+## indirect_k = a_k * b_k
+## Var(indirect_k) ≈ b_k^2 Var(a_k) + a_k^2 Var(b_k)
+## =========================================================
+mediation_delta_joint <- function(outcome_dat, long_dat, sel_ids) {
+  
+  if (length(sel_ids) == 0) {
+    return(tibble())
+  }
+  
+  ## Step A: estimate slopes for selected mediators
+  S_df_all <- estimate_slopes_multi(long_dat = long_dat, p = max(sel_ids))
+  S_names  <- paste0("S", sel_ids)
+  
+  dat <- outcome_dat %>%
+    left_join(S_df_all[, c("id", S_names), drop = FALSE], by = "id")
+  
+  ## Step B: get a-hat and se(a) from mixed model T:time
+  a_list <- lapply(sel_ids, function(k) {
+    mk <- paste0("M", k)
+    df_k <- long_dat[, c("id", "time", "T", mk)]
+    names(df_k)[names(df_k) == mk] <- "M"
+    df_k$id <- factor(df_k$id)
+    
+    fit <- try(lmer(M ~ T * time + (time | id), data = df_k, REML = FALSE),
+               silent = TRUE)
+    
+    if (inherits(fit, "try-error")) {
+      return(data.frame(k = k, a_hat = NA_real_, se_a = NA_real_))
+    }
+    
+    coefs <- summary(fit)$coefficients
+    if (!("T:time" %in% rownames(coefs))) {
+      return(data.frame(k = k, a_hat = NA_real_, se_a = NA_real_))
+    }
+    
+    data.frame(
+      k    = k,
+      a_hat = coefs["T:time", "Estimate"],
+      se_a  = coefs["T:time", "Std. Error"]
+    )
+  })
+  
+  a_tbl <- bind_rows(a_list)
+  
+  ## Step C: outcome model with selected slopes jointly
+  form_y <- as.formula(
+    paste("Y ~ T +", paste(S_names, collapse = " + "))
+  )
+  
+  fit_y <- try(lm(form_y, data = dat), silent = TRUE)
+  
+  if (inherits(fit_y, "try-error")) {
+    out <- a_tbl %>%
+      mutate(
+        b_hat = NA_real_,
+        se_b  = NA_real_,
+        indirect = NA_real_,
+        se_indirect = NA_real_,
+        z = NA_real_,
+        p = NA_real_,
+        ci_lower = NA_real_,
+        ci_upper = NA_real_
+      )
+    return(out)
+  }
+  
+  coef_y <- summary(fit_y)$coefficients
+  
+  b_tbl <- lapply(seq_along(sel_ids), function(i) {
+    k <- sel_ids[i]
+    sk <- paste0("S", k)
+    
+    if (!(sk %in% rownames(coef_y))) {
+      return(data.frame(k = k, b_hat = NA_real_, se_b = NA_real_))
+    }
+    
+    data.frame(
+      k     = k,
+      b_hat = coef_y[sk, "Estimate"],
+      se_b  = coef_y[sk, "Std. Error"]
+    )
+  }) %>% bind_rows()
+  
+  ## Step D: delta method
+  out <- a_tbl %>%
+    left_join(b_tbl, by = "k") %>%
+    mutate(
+      indirect = a_hat * b_hat,
+      se_indirect = sqrt((b_hat^2) * (se_a^2) + (a_hat^2) * (se_b^2)),
+      z = indirect / se_indirect,
+      p = 2 * pnorm(-abs(z)),
+      ci_lower = indirect - 1.96 * se_indirect,
+      ci_upper = indirect + 1.96 * se_indirect
+    )
+  
+  out
+}
+
+```
+
+
+
+```{r}
+## =========================================================
+## 5. Run one full simulation replicate
+## =========================================================
+run_one_rep_multi <- function(n = 200,
+                              p = 50,
+                              p_signal = 5,
+                              alpha_screen = 0.05,
+                              min_keep = 5) {
+  
+  simdat <- sim_one_dataset_multi(n = n, p = p, p_signal = p_signal)
+  
+  screen_out <- select_mediators_mixed_sim(
+    long_dat = simdat$long_dat,
+    p = p,
+    alpha_screen = alpha_screen,
+    min_keep = min_keep
+  )
+  
+  sel_ids <- screen_out$selected_mediators
+  
+  med_out <- mediation_delta_joint(
+    outcome_dat = simdat$outcome_dat,
+    long_dat    = simdat$long_dat,
+    sel_ids     = sel_ids
+  )
+  
+  if (nrow(med_out) == 0) {
+    return(tibble(
+      k = integer(0), a_hat = numeric(0), se_a = numeric(0),
+      b_hat = numeric(0), se_b = numeric(0),
+      indirect = numeric(0), se_indirect = numeric(0),
+      z = numeric(0), p = numeric(0),
+      ci_lower = numeric(0), ci_upper = numeric(0),
+      true_ie = numeric(0), is_signal = logical(0), selected = logical(0)
+    ))
+  }
+  
+  med_out %>%
+    mutate(
+      true_ie   = simdat$true_ie[k],
+      is_signal = k <= p_signal,
+      selected  = TRUE
+    )
+}
+```
+
+
+```{r}
+## =========================================================
+## 6. Run 100 simulations
+## =========================================================
+run_simulation_multi <- function(n_sim = 100,
+                                 n = 200,
+                                 p = 50,
+                                 p_signal = 5,
+                                 alpha_screen = 0.05,
+                                 min_keep = 2,
+                                 alpha_test = 0.05,
+                                 seed = 123) {
+  
+  set.seed(seed)
+  
+  res_list <- vector("list", n_sim)
+  
+  for (s in 1:n_sim) {
+    cat("Running simulation", s, "of", n_sim, "\n")
+    tmp <- run_one_rep_multi(
+      n = n,
+      p = p,
+      p_signal = p_signal,
+      alpha_screen = alpha_screen,
+      min_keep = min_keep
+    )
+    tmp$sim <- s
+    res_list[[s]] <- tmp
+  }
+  
+  all_res <- bind_rows(res_list)
+  
+  valid_res <- all_res %>%
+    filter(!is.na(indirect), !is.na(se_indirect), !is.na(p)) %>%
+    mutate(
+      sig  = p < alpha_test,
+      bias = indirect - true_ie
+    )
+  
+  overall_summary <- valid_res %>%
+    summarise(
+      TPR = mean(sig[is_signal], na.rm = TRUE),
+      FPR = mean(sig[!is_signal], na.rm = TRUE),
+      avg_bias_signal = mean(bias[is_signal], na.rm = TRUE),
+      avg_bias_noise = mean(bias[!is_signal], na.rm = TRUE),
+      avg_ci_lower_signal = mean(ci_lower[is_signal], na.rm = TRUE),
+      avg_ci_upper_signal = mean(ci_upper[is_signal], na.rm = TRUE),
+      avg_model_se_signal = mean(se_indirect[is_signal], na.rm = TRUE)
+    )
+  
+  empirical_se_tbl <- valid_res %>%
+  mutate(
+    covered = (ci_lower <= true_ie & ci_upper >= true_ie)
+  ) %>%
+  group_by(k, is_signal, true_ie) %>%
+  summarise(
+    n_selected = n(),
+    mean_a_hat = mean(a_hat, na.rm = TRUE),
+    mean_b_hat = mean(b_hat, na.rm = TRUE),
+    mean_est = mean(indirect, na.rm = TRUE),
+    mean_bias = mean(bias, na.rm = TRUE),
+    empirical_se = sd(indirect, na.rm = TRUE),
+    mean_model_se = mean(se_indirect, na.rm = TRUE),
+    mean_ci_lower = mean(ci_lower, na.rm = TRUE),
+    mean_ci_upper = mean(ci_upper, na.rm = TRUE),
+    mean_ci_length = mean(ci_upper - ci_lower, na.rm = TRUE),
+    coverage = mean(covered, na.rm = TRUE),
+    detection_rate = mean(sig, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  arrange(k)
+  
+  list(
+    all_results = all_res,
+    valid_results = valid_res,
+    overall_summary = overall_summary,
+    empirical_se_by_mediator = empirical_se_tbl
+  )
+}
+```
+
+```{r}
+## =========================================================
+## 7. Run it
+## =========================================================
+sim_out <- run_simulation_multi(
+  n_sim = 500,
+  n = 200,
+  p = 50,
+  p_signal = 5,
+  alpha_screen = 0.05,
+  min_keep = 2,
+  alpha_test = 0.05,
+  seed = 123
+)
+sim_out$overall_summary
+sim_out$power_summary
+sim_out$signal_summary
+sim_out$empirical_se_by_mediator
+```
+
+
+
